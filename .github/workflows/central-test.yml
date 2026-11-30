@@ -1,10 +1,10 @@
-name: test-box
+name:test-box
 
 on:
   workflow_call:
     inputs:
       runs_on:
-        description: "Runner lable: 'ubuntu-latest' or 'self-hosted'"
+        description: "Runner label: 'ubuntu-latest' or 'self-hosted'"
         required: false
         type: string
         default: "ubuntu-latest"
@@ -19,7 +19,7 @@ on:
         type: boolean
         default: false
       deploy_environment:
-        description: "Github Environment name for secrets"
+        description: "GitHub Environment name for secrets"
         required: false
         type: string
         default: "staging"
@@ -28,6 +28,21 @@ on:
         required: false
         type: string
         default: "app"
+      app_name:
+        description: "Unique application name"
+        required: false
+        type: string
+        default: ""
+      server_domain:
+        description: "Public domain routed to this application"
+        required: false
+        type: string
+        default: "_"
+      container_port:
+        description: "Internal HTTP port exposed by the application container"
+        required: false
+        type: string
+        default: "8080"
       health_endpoint:
         description: "HTTP endpoint to verify smoke tests"
         required: false
@@ -35,6 +50,12 @@ on:
         default: "/"
     secrets:
       GHCR_PULL_TOKEN:
+        required: false
+      DEPLOY_HOST:
+        required: false
+      DEPLOY_USER:
+        required: false
+      DEPLOY_SSH_KEY:
         required: false
 
 jobs:
@@ -98,7 +119,7 @@ jobs:
       contents: read
       packages: write
     outputs:
-      image_tag: ${{steps.meta.outputs.tags}}
+      image_tag: ${{steps.meta.outputs.version}}
       image_name: ${{steps.image_path.outputs.lowercase_image}}
     steps:
       - name: Checkout Code
@@ -123,8 +144,8 @@ jobs:
         with:
           images: ${{steps.image_path.outputs.lowercase_image}}
           tags: |
-            type=raw,value=latest
             type=sha,format=short
+            type=raw,value=latest
 
       - name: Build and Push Image
         uses: docker/build-push-action@v5
@@ -133,3 +154,51 @@ jobs:
           push: true
           tags: ${{steps.meta.outputs.tags}}
           labels: ${{steps.meta.outputs.labels}}
+
+  deploy:
+    needs: [publish]
+    if: ${{inputs.enable_deploy}}
+    runs-on: ubuntu-latest
+    environment: ${{inputs.deploy_environment}}
+    steps:
+      - name: Checkout Central Infrastructure (test-box)
+        uses: actions/checkout@v4
+        with:
+          repository: Lliam-Rankins/test-box
+          path: central-test-box
+
+      - name: Setup SSH Key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{secrets.DEPLOY_SSH_KEY}}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H "${{secrets.DEPLOY_HOST}}" >> ~/.ssh/known_hosts
+
+      - name: Execute Deployment and Traffic Switch via Ansible
+        env:
+          APP_NAME: ${{inputs.app_name || github.event.repository.name}}
+          CONTAINER_PORT: ${{inputs.container_port}}
+          HEALTH_ENDPOINT: ${{inputs.health_endpoint}}
+          IMAGE_REF: "${{needs.publish.outputs.image_name}}:${{needs.publish.outputs.image_tag}}"
+          GHCR_TOKEN: ${{secrets.GHCR_PULL_TOKEN || secrets.GITHUB_TOKEN}}
+          REPO_OWNER: ${{github.repository_owner}}
+        run: |
+          jq -n \
+            --arg app "$APP_NAME" \
+            --arg port "$CONTAINER_PORT" \
+            --arg endpoint "$HEALTH_ENDPOINT" \
+            --arg img "$IMAGE_REF" \
+            --arg owner "$REPO_OWNER" \
+            '{
+              app_name: $app,
+              container_port: $port,
+              health_endpoint: $endpoint,
+              image: $img,
+              repo_owner: $owner
+            }' > /tmp/ansible-vars.json
+
+          ansible-playbook -i "${{secrets.DEPLOY_HOST}}," \
+            central-test-box/playbooks/deploy-app.yaml \
+            -u "${{secrets.DEPLOY_USER}}" \
+            --private-key ~/.ssh/id_rsa \
+            --extra-vars "@/tmp/ansible-vars.json"

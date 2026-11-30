@@ -1,0 +1,93 @@
+---
+- name: Deploy Application and Switch Traffic
+  hosts: all
+  become: yes
+
+  vars:
+    app_dir: "/opt/apps/{{ app_name }}"
+    health_endpoint: "{{ health_endpoint | default('/') }}"
+    repo_owner: "{{ repo_owner | default(ansible_user) }}"
+
+  tasks:
+    - name: 1. Validate required variables
+      fail:
+        msg: "Variables 'app_name' and 'image' are required for deployment."
+      when: >
+        app_name is not defined or app_name | length == 0 or
+        image is not defined or image | length == 0
+
+    - name: 2. Authenticate Docker to GitHub Container Registry
+      command: docker login ghcr.io -u {{ repo_owner }} --password-stdin
+      args:
+        stdin: "{{ lookup('env', 'GHCR_TOKEN') }}"
+      no_log: true
+      when: lookup('env', 'GHCR_TOKEN') != ''
+
+    - name: 3. Read active slot tracker
+      slurp:
+        src: "{{ app_dir }}/.active_slot"
+      register: active_slot_raw
+
+    - name: 4. Determine current slot and candidate staging slot
+      set_fact:
+        current_slot: "{{ active_slot_raw['content'] | b64decode | trim }}"
+        target_slot: "{{ 'green' if (active_slot_raw['content'] | b64decode | trim) == 'blue' else 'blue' }}"
+        staging_port: "{{ '8082' if (active_slot_raw['content'] | b64decode | trim) == 'blue' else '8081' }}"
+
+    - name: 5. Pull candidate container image from GHCR
+      command: docker pull {{ image }}
+
+    # =========================================================================
+    # Staged Deployment, Verification, and Big Flip Traffic Switch
+    # =========================================================================
+    - name: Execute Staged Deployment with Atomic Rollback
+      block:
+        - name: 6. Start candidate container on staging slot
+          command: docker compose -f compose.bluegreen.yml up -d --no-deps app_{{ target_slot }}
+          args:
+            chdir: "{{ app_dir }}"
+          environment:
+            IMAGE_BLUE: "{{ image if target_slot == 'blue' else '' }}"
+            IMAGE_GREEN: "{{ image if target_slot == 'green' else '' }}"
+
+        - name: 7. Execute automated smoke tests against candidate container
+          uri:
+            url: "http://127.0.0.1:{{ staging_port }}{{ health_endpoint }}"
+            status_code: 200
+          register: smoke_result
+          until: smoke_result.status == 200
+          retries: 15
+          delay: 2
+
+        - name: 8. THE BIG FLIP - Switch Nginx upstream symlink to verified candidate
+          file:
+            src: "upstream_{{ target_slot }}.conf"
+            dest: "{{ app_dir }}/nginx/upstream.conf"
+            state: link
+
+        - name: 9. Reload central Nginx proxy gateway
+          command: docker exec proxy_gateway nginx -s reload
+
+        - name: 10. Update active slot record
+          copy:
+            dest: "{{ app_dir }}/.active_slot"
+            content: "{{ target_slot }}\n"
+            mode: '0644'
+
+        - name: 11. Gracefully stop previous slot container
+          command: docker compose -f compose.bluegreen.yml stop app_{{ current_slot }}
+          args:
+            chdir: "{{ app_dir }}"
+
+      rescue:
+        - name: ROLLBACK - Stop candidate staging container
+          command: docker compose -f compose.bluegreen.yml stop app_{{ target_slot }}
+          args:
+            chdir: "{{ app_dir }}"
+          ignore_errors: yes
+
+        - name: ROLLBACK - Fail deployment run
+          fail:
+            msg: >-
+              Smoke tests failed on candidate container (app_{{ target_slot }} on port {{ staging_port }}).
+              Candidate stopped. Live traffic remains unaffected on app_{{ current_slot }}.
