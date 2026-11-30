@@ -1,4 +1,4 @@
-name:test-box
+name: test-box
 
 on:
   workflow_call:
