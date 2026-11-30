@@ -5,8 +5,8 @@
 
   vars:
     app_dir: "/opt/apps/{{ app_name }}"
-    health_endpoint: "{{ health_endpoint | default('/') }}"
-    repo_owner: "{{ repo_owner | default(ansible_user) }}"
+    health_endpoint: "/"
+    repo_owner: "{{ ansible_user }}"
 
   tasks:
     - name: 1. Validate required variables

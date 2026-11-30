@@ -6,8 +6,13 @@
   vars:
     app_dir: "/opt/apps/{{ app_name }}"
     gateway_conf_dir: "/opt/gateway/conf.d"
-    container_port: "{{ container_port | default('8080') }}"
-    server_domain: "{{ server_domain | default('_') }}"
+    container_port: "8080"
+    server_domain: "_"
+    enable_db: true
+    db_name: "publishing_house_database"
+    db_user: "testuser"
+    db_password: "testpassword"
+    db_root_password: "testrootpassword"
 
   tasks:
     - name: 1. Validate required variables
@@ -96,34 +101,88 @@
           }
         mode: '0644'
 
-    - name: 10. Generate production Blue/Green Compose file
+    - name: 10. Generate production Blue/Green Compose file with database
       copy:
         dest: "{{ app_dir }}/compose.bluegreen.yml"
         content: |
           services:
+          {% if enable_db | bool %}
+            db:
+              image: mariadb:11
+              container_name: {{ app_name }}_database
+              restart: always
+              environment:
+                MARIADB_ROOT_PASSWORD: {{ db_root_password }}
+                MARIADB_DATABASE: {{ db_name }}
+                MARIADB_USER: {{ db_user }}
+                MARIADB_PASSWORD: {{ db_password }}
+              volumes:
+                - db_data:/var/lib/mysql
+              networks:
+                - internal_net
+          {% endif %}
+
             app_blue:
               image: ${IMAGE_BLUE:-{{ app_name }}:latest}
               container_name: {{ app_name }}_blue
               restart: always
+              environment:
+          {% if enable_db | bool %}
+                DB_HOST: db
+                DB_PORT: 3306
+                DB_NAME: {{ db_name }}
+                DB_USER: {{ db_user }}
+                DB_PASSWORD: {{ db_password }}
+          {% endif %}
+                PORT: {{ container_port }}
               ports:
                 - "127.0.0.1:8081:{{ container_port }}"
               networks:
                 - gateway_net
+          {% if enable_db | bool %}
+                - internal_net
+          {% endif %}
 
             app_green:
               image: ${IMAGE_GREEN:-{{ app_name }}:latest}
               container_name: {{ app_name }}_green
               restart: always
+              environment:
+          {% if enable_db | bool %}
+                DB_HOST: db
+                DB_PORT: 3306
+                DB_NAME: {{ db_name }}
+                DB_USER: {{ db_user }}
+                DB_PASSWORD: {{ db_password }}
+          {% endif %}
+                PORT: {{ container_port }}
               ports:
                 - "127.0.0.1:8082:{{ container_port }}"
               networks:
                 - gateway_net
+          {% if enable_db | bool %}
+                - internal_net
+          {% endif %}
+
+          {% if enable_db | bool %}
+          volumes:
+            db_data:
+          {% endif %}
 
           networks:
             gateway_net:
               external: true
+          {% if enable_db | bool %}
+            internal_net:
+          {% endif %}
         mode: '0644'
 
-    - name: 11. Reload central Nginx proxy gateway
+    - name: 11. Start persistent database service if enabled
+      command: docker compose -f compose.bluegreen.yml up -d db
+      args:
+        chdir: "{{ app_dir }}"
+      when: enable_db | bool
+
+    - name: 12. Reload central Nginx proxy gateway
       command: docker exec proxy_gateway nginx -s reload
       ignore_errors: yes
