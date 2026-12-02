@@ -31,19 +31,38 @@
         - "{{ app_dir }}/nginx"
         - "{{ gateway_conf_dir }}"
 
-    - name: 3. Ensure gateway_net Docker network exists
+    - name: 3. Ensure HTTP service is permitted in firewalld
+      command: firewall-cmd --permanent --add-service=http
+      register: firewall_result
+      changed_when: "'ALREADY_ENABLED' not in firewall_result.stderr and firewall_result.rc == 0"
+      failed_when: false
+
+    - name: 4. Reload firewalld if configuration changed
+      command: firewall-cmd --reload
+      when: firewall_result.changed
+
+    - name: 5. Ensure gateway_net Docker network exists
       command: docker network create gateway_net
       register: network_create_result
       failed_when: network_create_result.rc != 0 and 'already exists' not in network_create_result.stderr
       changed_when: network_create_result.rc == 0
 
-    - name: 4. Ensure central Nginx reverse proxy gateway container is running
+    - name: 6. Inspect proxy_gateway network mode
+      command: docker inspect -f '{% raw %}{{ .HostConfig.NetworkMode }}{% endraw %}' proxy_gateway
+      register: proxy_net_mode
+      failed_when: false
+      changed_when: false
+
+    - name: 7. Remove proxy_gateway if network mode is not host
+      command: docker rm -f proxy_gateway
+      when: proxy_net_mode.rc == 0 and proxy_net_mode.stdout != 'host'
+
+    - name: 8. Ensure central Nginx reverse proxy gateway container is running
       command: >
         docker run -d
         --name proxy_gateway
         --restart always
-        --network gateway_net
-        -p 80:80
+        --network host
         -v {{ gateway_conf_dir }}:/etc/nginx/conf.d:ro
         -v /opt/apps:/opt/apps:ro
         nginx:alpine
@@ -51,7 +70,7 @@
       failed_when: gateway_run_result.rc != 0 and 'already in use by container' not in gateway_run_result.stderr
       changed_when: gateway_run_result.rc == 0
 
-    - name: 5. Generate upstream_blue.conf
+    - name: 9. Generate upstream_blue.conf
       copy:
         dest: "{{ app_dir }}/nginx/upstream_blue.conf"
         content: |
@@ -60,7 +79,7 @@
           }
         mode: '0644'
 
-    - name: 6. Generate upstream_green.conf
+    - name: 10. Generate upstream_green.conf
       copy:
         dest: "{{ app_dir }}/nginx/upstream_green.conf"
         content: |
@@ -69,20 +88,20 @@
           }
         mode: '0644'
 
-    - name: 7. Initialize upstream.conf symlink to blue if missing
+    - name: 11. Initialize upstream.conf symlink to blue if missing
       file:
         src: "upstream_blue.conf"
         dest: "{{ app_dir }}/nginx/upstream.conf"
         state: link
 
-    - name: 8. Initialize .active_slot tracker to green if missing (first deployment targets blue)
+    - name: 12. Initialize .active_slot tracker to green if missing (first deployment targets blue)
       copy:
         dest: "{{ app_dir }}/.active_slot"
         content: "green\n"
         force: no
         mode: '0644'
 
-    - name: 9. Create Nginx routing configuration for domain
+    - name: 13. Create Nginx routing configuration for domain
       copy:
         dest: "{{ gateway_conf_dir }}/{{ app_name }}.conf"
         content: |
@@ -101,7 +120,7 @@
           }
         mode: '0644'
 
-    - name: 10. Generate production Blue/Green Compose file with database
+    - name: 14. Generate production Blue/Green Compose file with database
       copy:
         dest: "{{ app_dir }}/compose.bluegreen.yml"
         content: |
@@ -177,12 +196,12 @@
           {% endif %}
         mode: '0644'
 
-    - name: 11. Start persistent database service if enabled
+    - name: 15. Start persistent database service if enabled
       command: docker compose -f compose.bluegreen.yml up -d db
       args:
         chdir: "{{ app_dir }}"
       when: enable_db | bool
 
-    - name: 12. Reload central Nginx proxy gateway
+    - name: 16. Reload central Nginx proxy gateway
       command: docker exec proxy_gateway nginx -s reload
       ignore_errors: yes

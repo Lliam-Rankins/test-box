@@ -164,7 +164,7 @@ jobs:
 
   deploy:
     needs: [publish]
-    if: ${{inputs.enable_deploy}}
+    if: ${{ inputs.enable_deploy && needs.publish.result == 'success' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') }}
     runs-on: ubuntu-latest
     environment: ${{inputs.deploy_environment}}
     steps:
