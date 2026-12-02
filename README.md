@@ -1,150 +1,84 @@
 # test-box
 
-A centralized CI/CD infrastructure project that runs tests for multiple application repositories on a self-hosted Oracle Linux runner using ephemeral Docker containers.
+A centralized hub-and-spoke CI/CD infrastructure repository. Application repositories (spokes) trigger a single reusable GitHub Actions workflow in `test-box` to run containerized linting and tests, publish multi-architecture Docker images to GitHub Container Registry (GHCR), and deploy updates using zero-downtime Blue/Green switching.
 
-Instead of writing and maintaining separate CI pipelines and runner configurations across every project, `test-box` acts as a central hub. Application repositories (spokes) only need a minimal trigger workflow and a Dockerfile. All build, execution, and cleanup logic lives here.
+![Test-Box Pipeline](media/Test-Box_Pipeline.png)
 
-## Architecture
+## Repository Code and Where to Find It
 
-This project uses a hub-and-spoke model:
+| File / Directory | Purpose |
+| :--- | :--- |
+| [`.github/workflows/central-test.yml`](.github/workflows/central-test.yml) | Central reusable workflow (`lint`, `test`, `publish`, `deploy`) called by spoke repositories |
+| [`playbooks/setup-project.yaml`](playbooks/setup-project.yaml) | Day 0 Ansible playbook that provisions server directories, firewall rules, the `proxy_gateway` Nginx container, optional MariaDB, and per-app Blue/Green ports |
+| [`playbooks/deploy-app.yaml`](playbooks/deploy-app.yaml) | Day 2 Ansible playbook run by CD to pull the new image, boot the staging slot, run HTTP smoke tests, flip the Nginx upstream link, and stop the previous slot (with automatic rollback on failure) |
+| [`0-update-security.yaml`](0-update-security.yaml) | Updates packages on target Linux hosts |
+| [`1-setup-test-box.yaml`](1-setup-test-box.yaml) | Installs Docker and provisions optional self-hosted GitHub Actions runners from [`repositories.yml`](repositories.template.yml) |
+| [`hosts.example.yaml`](hosts.example.yaml) | Example Ansible inventory template (`hosts.yaml` is gitignored) |
+| [`secrets.template.yaml`](secrets.template.yaml) | Template for runner registration secrets (`secrets.yaml` is gitignored) |
+| [`repositories.template.yml`](repositories.template.yml) | Template listing spoke repositories for self-hosted runner provisioning |
 
-- **The Hub (`test-box`):** Contains the reusable GitHub Actions workflow (`.github/workflows/central-test.yml`) and the Ansible playbooks used to provision the execution node.
-- **The Execution Node (Oracle Linux VM):** An Oracle Linux instance running Docker and self-hosted GitHub Actions Runner services managed by systemd.
-- **The Spokes (Application Repositories):** Standard application repositories that contain only application code, a `Dockerfile`, and a trigger workflow that calls the central test workflow.
+## Workflows Overview
 
-### Security and Isolation
+### Central Reusable Pipeline ([`central-test.yml`](.github/workflows/central-test.yml))
 
-- All test suites run inside ephemeral Docker containers (`docker run --rm`). Application code never runs directly on the host operating system.
-- Docker images are tagged with the caller repository's commit SHA (`test-box-${{ github.sha }}`) and removed immediately after the test run finishes (`docker rmi`).
-- Runner services run under the `docker` user group to allow container execution without requiring `sudo`.
+1. **`lint`** *(optional via `enable_lint: true`)*: Builds the spoke container or Docker Compose stack with `LINT=true` and fails on non-zero exit codes.
+2. **`test`**: Builds the spoke container or Docker Compose stack with `TEST=true` and reports the exit code of `test_service` (default `app`).
+3. **`publish`**: Runs on pushes to `release`, `release/*` (and `main`/`master` unless `release_only: true`). Uses QEMU and Docker Buildx to build and push `linux/amd64` and `linux/arm64` images to GHCR (`ghcr.io/<owner>/<repo>`).
+4. **`deploy`** *(optional via `enable_deploy: true`)*: Runs after `publish` succeeds on release branches. Injects GitHub Secrets (`DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`, optional `GHCR_PULL_TOKEN`) and runs [`playbooks/deploy-app.yaml`](playbooks/deploy-app.yaml).
 
-## Requirements
+### Deployment Strategy (Single-Host Blue/Green)
 
-Before provisioning the runner, ensure you have:
+- Each app runs two candidate slots on loopback ports (`blue_port` and `green_port`, defaulting to `8081` and `8082`) behind a shared `proxy_gateway` Nginx container listening on port 80.
+- Persistent databases (optional MariaDB via `enable_db`) stay running in a named Docker volume while `deploy-app.yaml` cycles only the inactive app slot (`--no-deps`), runs smoke tests against `health_endpoint`, updates the `upstream.conf` symlink, and reloads Nginx.
 
-- An Oracle Linux 9 instance (x86_64 or ARM64 Ampere A1) with SSH access.
-- Ansible installed on your local machine.
-- The `monolithprojects.github_actions_runner` Ansible role installed locally:
-    ```bash
-    ansible-galaxy install monolithprojects.github_actions_runner
-    ```
-- A GitHub Personal Access Token (PAT) with `Administration: Read and Write` permissions for all repositories where runners will be registered.
+## Quick Start
 
-## Repository Setup
+### 1. Provision a New Application on the Server (Day 0)
 
-### 1. Configure Inventory
-
-Copy the example inventory file and add your server details:
-
-```bash
-cp hosts.example.yaml hosts.yaml
-```
-
-Edit `hosts.yaml` with your server IP, SSH user (default for Oracle Linux is `opc`), and SSH private key path.
-
-### 2. Configure Secrets
-
-Copy the secrets template:
+Copy [`hosts.example.yaml`](hosts.example.yaml) to `hosts.yaml`, set your target server details, and run [`playbooks/setup-project.yaml`](playbooks/setup-project.yaml):
 
 ```bash
-cp secrets.template.yaml secrets.yaml
+ansible-playbook -i hosts.yaml playbooks/setup-project.yaml \
+  -e "app_name=my-app server_domain=app.example.com container_port=8080 blue_port=8081 green_port=8082"
 ```
 
-Edit `secrets.yaml` with your GitHub account name and Personal Access Token:
+Pass `-e "enable_db=false"` if the application does not need a local MariaDB container.
 
-```yaml
-access_token: "YOUR_GITHUB_PAT"
-github_account: "ACCOUNT_NAME"
-```
+### 2. Add the Spoke Workflow to Your Application Repository
 
-You can optionally encrypt this file using Ansible Vault:
-
-```bash
-ansible-vault encrypt secrets.yaml
-```
-
-### 3. Configure Target Repositories
-
-Edit `repositories.yml` to list the repositories that should have runners deployed on this machine:
-
-```yaml
-repositories:
-    - "REPOSITORY_NAME"
-    - "REPOSITORY_NAME"
-    - "REPOSITORY_NAME"
-```
-
-### 4. Run the Provisioning Playbooks
-
-First, update the host packages:
-
-```bash
-ansible-playbook -i hosts.yaml 0-update-security.yaml
-```
-
-Next, install Docker, configure user permissions, and deploy the runner services:
-
-```bash
-ansible-playbook -i hosts.yaml 1-setup-test-box.yaml
-```
-
-Each repository listed in `repositories.yml` will get an isolated runner instance deployed under `/opt/actions-runner/<repo-name>` with its own systemd service.
-
-## Connecting an Application Repository
-
-To connect a new or existing repository to the test-box system:
-
-### 1. Add the Repository to Ansible
-
-Add the repository name to `repositories.yml` and run `1-setup-test-box.yaml` to register and start its runner. Ensure your GitHub PAT has access to the new repository.
-
-### 2. Add the Spoke Trigger Workflow
-
-In your application repository, create `.github/workflows/test-box.yml`:
+Create `.github/workflows/test-box.yml` in the spoke repository:
 
 ```yaml
 name: Test-Box
 
 on:
-    push:
-        branches: [master, main]
-    pull_request:
-        branches: [master, main]
+  push:
+    branches: [main, master, dev, release, "release/**"]
+  pull_request:
+    branches: [main, master, dev, release, "release/**"]
+    types: ["opened", "reopened", "synchronize"]
 
 jobs:
-    Call-Test-Box:
-        uses: ACCOUNT_NAME/test-box/.github/workflows/central-test.yml@master
+  Call-Test-Box:
+    permissions:
+      contents: read
+      packages: write
+    uses: Lliam-Rankins/test-box/.github/workflows/central-test.yml@master
+    with:
+      enable_lint: true
+      enable_deploy: true
+      release_only: false
+      app_name: "my-app"
+      server_domain: "app.example.com"
+      container_port: "8080"
+      health_endpoint: "/"
+      test_service: "app"
+    secrets: inherit
 ```
 
-### 3. Add a Dockerfile
+Set `enable_deploy: false` if a repository only needs `lint`, `test`, and GHCR publishing.
 
-In the root of your application repository, create a `Dockerfile` that defines your runtime environment, copies your application files, and runs your test framework:
+### 3. Configure Spoke `Dockerfile` and Secrets
 
-```dockerfile
-FROM python:3.12-slim
-
-WORKDIR /opt/app
-
-COPY . .
-
-RUN pip install pytest
-
-CMD ["python", "-m", "pytest"]
-```
-
-optionally, make the docker file for both production and testing by adding/changing the following to the docker file:
-
-```dockerfile
-ENV TEST="false"
-CMD if [ "$TEST" = "true" ]; then ["python", "-m", "pytest"]; fi
-```
-
-When code is pushed or a pull request is opened in the application repository:
-
-1. GitHub triggers the spoke workflow.
-2. The job routes to the self-hosted runner on the Oracle VM.
-3. The runner checks out the calling repository code at the triggering commit SHA.
-4. The runner builds the Docker image.
-5. The runner executes the container.
-6. The test framework exits with `0` (pass) or `1` (fail), which reports back to GitHub.
-7. The runner removes the Docker image.
+- Your spoke `Dockerfile` should check `LINT="true"` and `TEST="true"` environment variables to run linting, tests, or the production command.
+- For deployments, add `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`, and (for private GHCR packages) `GHCR_PULL_TOKEN` to the repository's GitHub Environment (`staging` by default).
