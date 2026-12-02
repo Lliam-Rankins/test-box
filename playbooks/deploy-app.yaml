@@ -28,11 +28,26 @@
         src: "{{ app_dir }}/.active_slot"
       register: active_slot_raw
 
-    - name: 4. Determine current slot and candidate staging slot
+    - name: 4a. Check for application slot port configuration
+      stat:
+        path: "{{ app_dir }}/.ports.json"
+      register: app_ports_stat
+
+    - name: 4b. Read application slot port configuration if present
+      slurp:
+        src: "{{ app_dir }}/.ports.json"
+      register: app_ports_raw
+      when: app_ports_stat.stat.exists
+
+    - name: 4c. Determine current slot, candidate slot, and port map
       set_fact:
         current_slot: "{{ active_slot_raw['content'] | b64decode | trim }}"
         target_slot: "{{ 'green' if (active_slot_raw['content'] | b64decode | trim) == 'blue' else 'blue' }}"
-        staging_port: "{{ '8082' if (active_slot_raw['content'] | b64decode | trim) == 'blue' else '8081' }}"
+        port_map: "{{ (app_ports_raw['content'] | b64decode | from_json) if app_ports_stat.stat.exists else {'blue': '8081', 'green': '8082'} }}"
+
+    - name: 4d. Determine candidate staging port
+      set_fact:
+        staging_port: "{{ port_map[target_slot] }}"
 
     - name: 5. Pull candidate container image from GHCR
       command: docker pull {{ image }}

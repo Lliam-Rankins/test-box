@@ -7,6 +7,8 @@
     app_dir: "/opt/apps/{{ app_name }}"
     gateway_conf_dir: "/opt/gateway/conf.d"
     container_port: "8080"
+    blue_port: "8081"
+    green_port: "8082"
     server_domain: "_"
     enable_db: true
     db_name: "publishing_house_database"
@@ -19,6 +21,11 @@
       fail:
         msg: "Variable 'app_name' is required to set up an application."
       when: app_name is not defined or app_name | length == 0
+
+    - name: 1b. Validate blue_port and green_port are distinct
+      fail:
+        msg: "Variables 'blue_port' and 'green_port' must be different."
+      when: (blue_port | string) == (green_port | string)
 
     - name: 2. Ensure application and gateway directories exist
       file:
@@ -75,7 +82,7 @@
         dest: "{{ app_dir }}/nginx/upstream_blue.conf"
         content: |
           upstream {{ app_name }}_live {
-              server 127.0.0.1:8081;
+              server 127.0.0.1:{{ blue_port }};
           }
         mode: '0644'
 
@@ -84,21 +91,35 @@
         dest: "{{ app_dir }}/nginx/upstream_green.conf"
         content: |
           upstream {{ app_name }}_live {
-              server 127.0.0.1:8082;
+              server 127.0.0.1:{{ green_port }};
           }
         mode: '0644'
 
-    - name: 11. Initialize upstream.conf symlink to blue if missing
+    - name: 11a. Check if upstream.conf symlink exists
+      stat:
+        path: "{{ app_dir }}/nginx/upstream.conf"
+        follow: no
+      register: upstream_link_stat
+
+    - name: 11b. Initialize upstream.conf symlink to blue if missing
       file:
         src: "upstream_blue.conf"
         dest: "{{ app_dir }}/nginx/upstream.conf"
         state: link
+      when: not upstream_link_stat.stat.exists
 
     - name: 12. Initialize .active_slot tracker to green if missing (first deployment targets blue)
       copy:
         dest: "{{ app_dir }}/.active_slot"
         content: "green\n"
         force: no
+        mode: '0644'
+
+    - name: 12b. Save application slot ports for automated deployments
+      copy:
+        dest: "{{ app_dir }}/.ports.json"
+        content: |
+          {"blue": "{{ blue_port }}", "green": "{{ green_port }}"}
         mode: '0644'
 
     - name: 13. Create Nginx routing configuration for domain
@@ -155,7 +176,7 @@
           {% endif %}
                 PORT: {{ container_port }}
               ports:
-                - "127.0.0.1:8081:{{ container_port }}"
+                - "127.0.0.1:{{ blue_port }}:{{ container_port }}"
               networks:
                 - gateway_net
           {% if enable_db | bool %}
@@ -176,7 +197,7 @@
           {% endif %}
                 PORT: {{ container_port }}
               ports:
-                - "127.0.0.1:8082:{{ container_port }}"
+                - "127.0.0.1:{{ green_port }}:{{ container_port }}"
               networks:
                 - gateway_net
           {% if enable_db | bool %}
