@@ -18,6 +18,11 @@ on:
         required: false
         type: boolean
         default: false
+      release_only:
+        description: "Publish and deploy only from release or release/* branches"
+        required: false
+        type: boolean
+        default: false
       deploy_environment:
         description: "GitHub Environment name for secrets"
         required: false
@@ -113,7 +118,7 @@ jobs:
 
   publish:
     needs: [test]
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+    if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/release' || startsWith(github.ref, 'refs/heads/release/') || (!inputs.release_only && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -164,7 +169,7 @@ jobs:
 
   deploy:
     needs: [publish]
-    if: ${{ inputs.enable_deploy && needs.publish.result == 'success' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') }}
+    if: ${{ inputs.enable_deploy && needs.publish.result == 'success' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/release' || startsWith(github.ref, 'refs/heads/release/') || (!inputs.release_only && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))) }}
     runs-on: ubuntu-latest
     environment: ${{inputs.deploy_environment}}
     steps:
